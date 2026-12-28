@@ -7587,6 +7587,8 @@ jobs:
           KMEOF
       - name: Patch app (double OCR pass + quota texts)
         run: python3 patch.py
+      - name: Admin edit and PDF
+        run: python3 patch2.py
       - name: Restore signing key
         id: ks
         uses: actions/cache/restore@v4
