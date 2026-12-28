@@ -7623,6 +7623,12 @@ jobs:
         run: |
           mkdir -p app/src/main/assets
           curl -fsSL -o app/src/main/assets/kfont.ttf "https://github.com/google/fonts/raw/main/ofl/notokufiarabic/NotoKufiArabic%5Bwght%5D.ttf" || echo "font download failed, using system font"
+          G=https://github.com/google/fonts/raw/main/ofl
+          curl -fsSL -o app/src/main/assets/knaskh.ttf "$G/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf" || echo "MISSING FONT knaskh"
+          curl -fsSL -o app/src/main/assets/kvazir.ttf "$G/vazirmatn/Vazirmatn%5Bwght%5D.ttf" || echo "MISSING FONT kvazir"
+          curl -fsSL -o app/src/main/assets/kruqaa.ttf "$G/arefruqaa/ArefRuqaa-Bold.ttf" || echo "MISSING FONT kruqaa"
+          curl -fsSL -o app/src/main/assets/kreem.ttf "$G/reemkufi/ReemKufi%5Bwght%5D.ttf" || echo "MISSING FONT kreem"
+          curl -fsSL -o app/src/main/assets/kmarhey.ttf "$G/marhey/Marhey%5Bwght%5D.ttf" || echo "MISSING FONT kmarhey"
 
       - name: Build APK
         env:

@@ -17,6 +17,10 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.widget.FrameLayout
 import android.widget.SeekBar
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.ContentValues
@@ -117,6 +121,7 @@ object Admin {
 
     fun hook(act: Activity, v: View, ci: ChItem, onDone: () -> Unit) {
         v.post {
+            if (ok() && findOver(act, ci) != null) v.visibility = View.INVISIBLE
             if (ok() && restore(act, ci)) {
                 if (v is TextView) v.text = ci.tr
                 onDone()
@@ -200,10 +205,39 @@ object Admin {
         dlg.window?.setLayout((act.resources.displayMetrics.widthPixels * 0.94).toInt(), WRAP)
     }
 
-    // ------------------------------------------------------------------ فڵچەی سپیکردنەوە
+    // ------------------------------------------------------------------ ستۆدیۆی لاپەڕە: سپیکردنەوە، سڕەرەوە، نووسین
 
-    /** هەموو ژمارەکان بەپێی پانی وێنەکەن، بۆیە لە هەر قەبارەیەکدا وەک خۆیان دەمێنن */
+    /** هەموو ژمارەکان بەپێی پانی وێنەکەن. color = 0 واتە سڕەرەوە */
     private class Stroke(val color: Int, val size: Float, val pts: ArrayList<Float>)
+
+    /** نووسینێک کە ئەدمین خۆی زیادی کردووە */
+    private data class Note(val x: Float, val y: Float, val text: String, val font: String, val size: Float, val color: Int)
+
+    /** جێگرەوەی وەرگێڕانی کۆن (کۆنەکە لە ci.tr دا دەمێنێتەوە). hide = بە تەواوی بشارەوە */
+    private data class Over(val hide: Boolean, val text: String, val font: String)
+
+    private class Page(val strokes: ArrayList<Stroke>, val notes: ArrayList<Note>)
+
+    private val pageCache = HashMap<String, Page>()
+    private val fontCache = HashMap<String, Typeface?>()
+    private var paintBox: ViewGroup? = null
+
+    private val FONTS = listOf(
+        "kfont" to "کوفی", "knaskh" to "نەسخ", "kvazir" to "وەزیر",
+        "kruqaa" to "ڕوقعە", "kreem" to "ڕیم", "kmarhey" to "کۆمیک"
+    )
+
+    private fun font(act: Activity, id: String): Typeface {
+        if (!fontCache.containsKey(id)) {
+            fontCache[id] = try { Typeface.createFromAsset(act.assets, id + ".ttf") } catch (e: Throwable) { null }
+        }
+        return fontCache[id] ?: Fonts.get(act)
+    }
+
+    private fun fontList(act: Activity): List<Pair<String, String>> {
+        for (f in FONTS) font(act, f.first)
+        return FONTS.filter { fontCache[it.first] != null }
+    }
 
     private fun srcKey(src: String): String {
         val path = src.substringBefore('?')
@@ -211,40 +245,96 @@ object Admin {
     }
 
     private fun paintPrefs(act: Activity) = act.getSharedPreferences("admin_paint", Activity.MODE_PRIVATE)
+    private fun overPrefs(act: Activity) = act.getSharedPreferences("admin_over", Activity.MODE_PRIVATE)
 
-    private fun loadStrokes(act: Activity, src: String): ArrayList<Stroke> {
-        val out = ArrayList<Stroke>()
+    private fun loadPage(act: Activity, src: String): Page {
+        val key = srcKey(src)
+        pageCache[key]?.let { return it }
+        val strokes = ArrayList<Stroke>()
+        val notes = ArrayList<Note>()
         try {
-            val arr = JSONArray(paintPrefs(act).getString(srcKey(src), "[]"))
+            val arr = JSONArray(paintPrefs(act).getString(key, "[]"))
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val a = o.getJSONArray("p")
                 val pts = ArrayList<Float>()
                 for (k in 0 until a.length()) pts.add(a.getDouble(k).toFloat())
-                out.add(Stroke(o.getInt("c"), o.getDouble("s").toFloat(), pts))
+                strokes.add(Stroke(o.getInt("c"), o.getDouble("s").toFloat(), pts))
+            }
+            val na = JSONArray(paintPrefs(act).getString("t:" + key, "[]"))
+            for (i in 0 until na.length()) {
+                val o = na.getJSONObject(i)
+                notes.add(
+                    Note(
+                        o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), o.getString("t"),
+                        o.getString("f"), o.getDouble("s").toFloat(), o.getInt("c")
+                    )
+                )
             }
         } catch (e: Exception) {
         }
-        return out
+        val page = Page(strokes, notes)
+        pageCache[key] = page
+        return page
     }
 
-    private fun saveStrokes(act: Activity, src: String, list: List<Stroke>) {
+    private fun savePage(act: Activity, src: String, strokes: List<Stroke>, notes: List<Note>) {
+        val key = srcKey(src)
         val arr = JSONArray()
-        for (st in list) {
+        for (st in strokes) {
             val a = JSONArray()
             for (v in st.pts) a.put(v.toDouble())
             arr.put(JSONObject().put("c", st.color).put("s", st.size.toDouble()).put("p", a))
         }
-        paintPrefs(act).edit().putString(srcKey(src), arr.toString()).apply()
+        val na = JSONArray()
+        for (n in notes) {
+            na.put(
+                JSONObject().put("x", n.x.toDouble()).put("y", n.y.toDouble()).put("t", n.text)
+                    .put("f", n.font).put("s", n.size.toDouble()).put("c", n.color)
+            )
+        }
+        paintPrefs(act).edit().putString(key, arr.toString()).putString("t:" + key, na.toString()).apply()
+        pageCache.remove(key)
+    }
+
+    private fun findOver(act: Activity, ci: ChItem): Over? {
+        val sp = overPrefs(act)
+        if (sp.all.isEmpty()) return null
+        val k = editKey(ci) ?: return null
+        for (d in intArrayOf(0, -1, 1, -2, 2)) {
+            val s = sp.getString(k.first + (k.second + d), null) ?: continue
+            return try {
+                val o = JSONObject(s)
+                Over(o.getBoolean("h"), o.getString("t"), o.getString("f"))
+            } catch (e: Exception) {
+                null
+            }
+        }
+        return null
+    }
+
+    private fun saveOver(act: Activity, ci: ChItem, ov: Over?) {
+        val k = editKey(ci) ?: return
+        val ed = overPrefs(act).edit()
+        for (d in -2..2) ed.remove(k.first + (k.second + d))
+        if (ov != null) {
+            ed.putString(k.first + k.second, JSONObject().put("h", ov.hide).put("t", ov.text).put("f", ov.font).toString())
+        }
+        ed.apply()
     }
 
     private fun drawStrokes(c: Canvas, list: List<Stroke>, width: Float) {
+        if (list.isEmpty()) return
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
         p.strokeCap = Paint.Cap.ROUND
         p.strokeJoin = Paint.Join.ROUND
+        val erase = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        // چینێکی جیا، تا سڕەرەوە تەنها سپیکردنەوە بسڕێتەوە نەک وێنەکە
+        val layer = c.saveLayer(null, null)
         for (st in list) {
             if (st.pts.size < 2) continue
-            p.color = st.color
+            p.xfermode = if (st.color == 0) erase else null
+            p.color = if (st.color == 0) Color.BLACK else st.color
             val w = st.size * width
             if (st.pts.size == 2) {
                 p.style = Paint.Style.FILL
@@ -262,6 +352,46 @@ object Admin {
             }
             c.drawPath(path, p)
         }
+        c.restoreToCount(layer)
+    }
+
+    private fun noteLayout(act: Activity, n: Note, width: Float): StaticLayout {
+        val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+        tp.typeface = font(act, n.font)
+        try { tp.setFontVariationSettings("'wght' 700") } catch (e: Throwable) { }
+        tp.textSize = maxOf(1f, n.size * width)
+        var widest = 1f
+        for (line in n.text.split("\n")) widest = maxOf(widest, tp.measureText(line))
+        val w = minOf(widest + tp.textSize * 0.4f, width * 0.96f).toInt().coerceAtLeast(1)
+        return StaticLayout.Builder.obtain(n.text, 0, n.text.length, tp, w)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setIncludePad(false)
+            .build()
+    }
+
+    private fun noteBounds(act: Activity, n: Note, width: Float): RectF {
+        val lay = noteLayout(act, n, width)
+        val cx = n.x * width
+        val cy = n.y * width
+        return RectF(cx - lay.width / 2f, cy - lay.height / 2f, cx + lay.width / 2f, cy + lay.height / 2f)
+    }
+
+    private fun drawNotes(act: Activity, c: Canvas, notes: List<Note>, width: Float) {
+        for (n in notes) {
+            val lay = noteLayout(act, n, width)
+            val tp = lay.paint
+            c.save()
+            c.translate(n.x * width - lay.width / 2f, n.y * width - lay.height / 2f)
+            // چوارچێوەی دەق بۆ ئەوەی لەسەر هەر ڕەنگێک بخوێنرێتەوە
+            tp.style = Paint.Style.STROKE
+            tp.strokeWidth = tp.textSize * 0.14f
+            tp.color = if (lum(n.color) > 140) Color.BLACK else Color.WHITE
+            lay.draw(c)
+            tp.style = Paint.Style.FILL
+            tp.color = n.color
+            lay.draw(c)
+            c.restore()
+        }
     }
 
     /** چینی سپیکردنەوە لەسەر لاپەڕەی وێب (لەژێر نووسینە کوردییەکان) */
@@ -272,52 +402,110 @@ object Admin {
         }
     }
 
-    private var paintBox: ViewGroup? = null
-
-    fun syncPaint(act: Activity, box: ViewGroup, sx: Int, sy: Int) {
-        paintBox = box
-        val have = HashMap<String, PaintLayer>()
-        for (i in box.childCount - 1 downTo 0) {
-            val v = box.getChildAt(i)
-            if (v is PaintLayer) have[v.key] = v
-        }
-        if (!ok()) {
-            for (v in have.values) box.removeView(v)
-            return
-        }
-        val r = ratio
-        for (im in imgs) {
-            val key = srcKey(im.src)
-            var v = have[key]
-            if (v == null) {
-                val list = loadStrokes(act, im.src)
-                if (list.isEmpty()) continue
-                v = PaintLayer(act, key)
-                v.list = list
-                box.addView(v, 0, FrameLayout.LayoutParams((im.w * r).toInt(), (im.h * r).toInt(), Gravity.TOP or Gravity.LEFT))
-                have[key] = v
-            }
-            v.translationX = im.x * r - sx
-            v.translationY = im.y * r - sy
+    /** چینی سەرەوە: وەرگێڕانی تایبەتی ئەدمین + نووسینە زیادکراوەکان */
+    private class TopLayer(val act: Activity, val key: String) : View(act) {
+        var img: Chapter.Img? = null
+        var items: List<ChItem> = emptyList()
+        var notes: List<Note> = emptyList()
+        override fun onDraw(canvas: Canvas) {
+            val im = img ?: return
+            val over = HashMap<ChItem, Over>()
+            for (ci in items) findOver(act, ci)?.let { over[ci] = it }
+            drawItems(act, canvas, width, im, ratio, items, over, false)
+            drawNotes(act, canvas, notes, width.toFloat())
         }
     }
 
-    /** یەک پەنجە = فڵچە ، دوو پەنجە = گەورەکردن و جووڵاندن */
+    fun syncPaint(act: Activity, box: ViewGroup, sx: Int, sy: Int, items: List<ChItem>) {
+        paintBox = box
+        val paints = HashMap<String, PaintLayer>()
+        val tops = HashMap<String, TopLayer>()
+        for (i in box.childCount - 1 downTo 0) {
+            val v = box.getChildAt(i)
+            if (v is PaintLayer) paints[v.key] = v
+            if (v is TopLayer) tops[v.key] = v
+        }
+        if (!ok()) {
+            for (v in paints.values) box.removeView(v)
+            for (v in tops.values) box.removeView(v)
+            return
+        }
+        val r = ratio
+        val hasOver = overPrefs(act).all.isNotEmpty()
+        if (hasOver) {
+            for (ci in items) {
+                val v = ci.view ?: continue
+                v.visibility = if (findOver(act, ci) != null) View.INVISIBLE else View.VISIBLE
+            }
+        }
+        for (im in imgs) {
+            val key = srcKey(im.src)
+            val page = loadPage(act, im.src)
+            val w = (im.w * r).toInt()
+            val h = (im.h * r).toInt()
+            if (page.strokes.isNotEmpty()) {
+                var v = paints[key]
+                if (v == null) {
+                    v = PaintLayer(act, key)
+                    box.addView(v, 0, FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.LEFT))
+                    paints[key] = v
+                }
+                v.list = page.strokes
+                v.translationX = im.x * r - sx
+                v.translationY = im.y * r - sy
+            }
+            if (page.notes.isNotEmpty() || hasOver) {
+                var t = tops[key]
+                if (t == null) {
+                    t = TopLayer(act, key)
+                    t.translationZ = 10f
+                    box.addView(t, FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.LEFT))
+                    tops[key] = t
+                }
+                t.img = im
+                t.items = items
+                t.notes = page.notes
+                t.translationX = im.x * r - sx
+                t.translationY = im.y * r - sy
+                t.invalidate()
+            }
+        }
+    }
+
+    private const val BRUSH = 0
+    private const val ERASE = 1
+    private const val TEXT = 2
+    private const val PICK = 3
+
+    private class State(val strokes: List<Stroke>, val notes: List<Note>, val over: Map<ChItem, Over>)
+
+    /** یەک پەنجە = ئامرازەکە ، دوو پەنجە = گەورەکردن و جووڵاندن */
     private class Board(
-        ctx: Context, val bmp: Bitmap, val text: Picture, val list: ArrayList<Stroke>, private val startY: Float
-    ) : View(ctx) {
+        val act: Activity, val bmp: Bitmap, val img: Chapter.Img, val items: List<ChItem>, private val startY: Float
+    ) : View(act) {
+        val strokes = ArrayList<Stroke>(loadPage(act, img.src).strokes)
+        val notes = ArrayList<Note>(loadPage(act, img.src).notes)
+        val over = HashMap<ChItem, Over>()
+        private val history = ArrayList<State>()
+        var tool = BRUSH
         var color = Color.WHITE
         var sizePx = 40f
-        var picking = false
         var onPicked: (Int) -> Unit = {}
+        var onItem: (ChItem) -> Unit = {}
+        var onNote: (Int, Float, Float) -> Unit = { _, _, _ -> }
+        private var itemsPic = Picture()
         private val m = Matrix()
         private val inv = Matrix()
         private var cur: Stroke? = null
         private var multi = false
         private var lastX = 0f
         private var lastY = 0f
+        private var downX = 0f
+        private var downY = 0f
+        private var drag = -1
+        private var moved = false
         private val bp = Paint(Paint.FILTER_BITMAP_FLAG)
-        private val zoom = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        private val zoom = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 m.postScale(d.scaleFactor, d.scaleFactor, d.focusX, d.focusY)
                 invalidate()
@@ -325,7 +513,51 @@ object Admin {
             }
         })
 
+        init {
+            for (ci in items) findOver(act, ci)?.let { over[ci] = it }
+            refresh()
+        }
+
+        fun refresh() {
+            val p = Picture()
+            drawItems(act, p.beginRecording(bmp.width, bmp.height), bmp.width, img, ratio, items, over, true)
+            p.endRecording()
+            itemsPic = p
+            invalidate()
+        }
+
+        fun remember() {
+            history.add(State(ArrayList(strokes), ArrayList(notes), HashMap(over)))
+            if (history.size > 60) history.removeAt(0)
+        }
+
+        fun undo() {
+            if (history.isEmpty()) return
+            val s = history.removeAt(history.size - 1)
+            strokes.clear(); strokes.addAll(s.strokes)
+            notes.clear(); notes.addAll(s.notes)
+            over.clear(); over.putAll(s.over)
+            refresh()
+        }
+
+        fun save() {
+            savePage(act, img.src, strokes, notes)
+            val s = bmp.width / (img.w * ratio)
+            for (ci in items) if (itemRect(ci, s) != null) saveOver(act, ci, over[ci])
+        }
+
+        private fun itemRect(ci: ChItem, s: Float): RectF? {
+            val r = ratio
+            val cx = ci.px + ci.w / 2f
+            val cy = ci.py + ci.h / 2f
+            val l0 = img.x * r
+            val t0 = img.y * r
+            if (cx < l0 || cx > l0 + img.w * r || cy < t0 || cy > t0 + img.h * r) return null
+            return RectF((ci.px - l0) * s, (ci.py - t0) * s, (ci.px - l0 + ci.w) * s, (ci.py - t0 + ci.h) * s)
+        }
+
         override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            if (ow > 0) return // کیبۆرد زووم و شوێنەکە تێکنەدات
             val s = w.toFloat() / bmp.width
             m.setScale(s, s)
             val top = (h / 2f - startY * bmp.height * s).coerceIn(minOf(0f, h - bmp.height * s), 0f)
@@ -336,8 +568,9 @@ object Admin {
             canvas.save()
             canvas.concat(m)
             canvas.drawBitmap(bmp, 0f, 0f, bp)
-            drawStrokes(canvas, list, bmp.width.toFloat())
-            canvas.drawPicture(text)
+            drawStrokes(canvas, strokes, bmp.width.toFloat())
+            canvas.drawPicture(itemsPic)
+            drawNotes(act, canvas, notes, bmp.width.toFloat())
             canvas.restore()
         }
 
@@ -348,7 +581,7 @@ object Admin {
             return a
         }
 
-        private fun focus(e: MotionEvent, skip: Int): FloatArray {
+        private fun center(e: MotionEvent, skip: Int): FloatArray {
             var x = 0f
             var y = 0f
             var n = 0
@@ -363,67 +596,195 @@ object Admin {
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             zoom.onTouchEvent(e)
+            val w = bmp.width.toFloat()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     multi = false
+                    moved = false
+                    drag = -1
+                    downX = e.x
+                    downY = e.y
                     val a = toImage(e.x, e.y)
-                    if (picking) {
-                        val x = a[0].toInt()
-                        val y = a[1].toInt()
-                        if (x >= 0 && y >= 0 && x < bmp.width && y < bmp.height) {
-                            color = bmp.getPixel(x, y)
-                            picking = false
-                            multi = true
-                            onPicked(color)
-                        }
-                    } else {
+                    if (tool == BRUSH || tool == ERASE) {
                         // قەبارەی فڵچە لەسەر شاشە جێگیرە، کە گەورەی بکەیت ورد دەبێتەوە
                         val values = FloatArray(9)
                         m.getValues(values)
-                        val w = bmp.width.toFloat()
-                        val st = Stroke(color, sizePx / values[Matrix.MSCALE_X] / w, arrayListOf(a[0] / w, a[1] / w))
-                        list.add(st)
+                        remember()
+                        val st = Stroke(if (tool == ERASE) 0 else color, sizePx / values[Matrix.MSCALE_X] / w, arrayListOf(a[0] / w, a[1] / w))
+                        strokes.add(st)
                         cur = st
+                    } else if (tool == TEXT) {
+                        drag = notes.indexOfLast { noteBounds(act, it, w).contains(a[0], a[1]) }
                     }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    cur?.let { list.remove(it) }
-                    cur = null
+                    val st = cur
+                    if (st != null) {
+                        strokes.remove(st)
+                        history.removeAt(history.size - 1)
+                        cur = null
+                    }
+                    drag = -1
                     multi = true
-                    val f = focus(e, -1)
+                    val f = center(e, -1)
                     lastX = f[0]
                     lastY = f[1]
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
-                    val f = focus(e, e.actionIndex)
+                    val f = center(e, e.actionIndex)
                     lastX = f[0]
                     lastY = f[1]
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val far = Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()) > Ui.dp(act, 8)
                     if (multi) {
                         if (e.pointerCount > 1) {
-                            val f = focus(e, -1)
+                            val f = center(e, -1)
                             m.postTranslate(f[0] - lastX, f[1] - lastY)
                             lastX = f[0]
                             lastY = f[1]
                         }
-                    } else {
-                        val st = cur
-                        if (st != null) {
+                    } else if (cur != null) {
+                        val a = toImage(e.x, e.y)
+                        cur?.pts?.add(a[0] / w)
+                        cur?.pts?.add(a[1] / w)
+                    } else if (tool == TEXT && (far || moved)) {
+                        if (drag >= 0) {
+                            if (!moved) remember()
                             val a = toImage(e.x, e.y)
-                            st.pts.add(a[0] / bmp.width)
-                            st.pts.add(a[1] / bmp.width)
+                            notes[drag] = notes[drag].copy(x = a[0] / w, y = a[1] / w)
+                        }
+                        moved = true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    cur = null
+                    val a = toImage(e.x, e.y)
+                    if (!multi && !moved) {
+                        if (tool == PICK) {
+                            val x = a[0].toInt()
+                            val y = a[1].toInt()
+                            if (x >= 0 && y >= 0 && x < bmp.width && y < bmp.height) {
+                                color = bmp.getPixel(x, y)
+                                tool = BRUSH
+                                onPicked(color)
+                            }
+                        } else if (tool == TEXT) {
+                            val s = bmp.width / (img.w * ratio)
+                            val hit = items.lastOrNull { itemRect(it, s)?.contains(a[0], a[1]) == true && (!it.tr.isNullOrEmpty() || over[it] != null) }
+                            if (drag >= 0) onNote(drag, 0f, 0f) else if (hit != null) onItem(hit) else onNote(-1, a[0] / w, a[1] / w)
                         }
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cur = null
+                MotionEvent.ACTION_CANCEL -> cur = null
             }
             invalidate()
             return true
         }
     }
 
-    /** لاپەڕەی ناوەڕاستی شاشە دەکاتەوە بۆ سپیکردنەوە */
+    private fun column(act: Activity): LinearLayout {
+        val col = LinearLayout(act)
+        col.orientation = LinearLayout.VERTICAL
+        col.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        col.setPadding(Ui.dp(act, 16), Ui.dp(act, 16), Ui.dp(act, 16), Ui.dp(act, 16))
+        col.background = Ui.round(act, Ui.SURFACE, 22)
+        return col
+    }
+
+    private fun strip(act: Activity, views: List<View>): HorizontalScrollView {
+        val row = LinearLayout(act)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        for (v in views) {
+            val lp = if (v.layoutParams != null) LinearLayout.LayoutParams(v.layoutParams.width, v.layoutParams.height) else LinearLayout.LayoutParams(WRAP, WRAP)
+            lp.marginEnd = Ui.dp(act, 6)
+            row.addView(v, lp)
+        }
+        val sc = HorizontalScrollView(act)
+        sc.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        sc.isHorizontalScrollBarEnabled = false
+        sc.addView(row)
+        sc.setPadding(Ui.dp(act, 6), Ui.dp(act, 6), Ui.dp(act, 6), Ui.dp(act, 6))
+        return sc
+    }
+
+    /** دیالۆگی نووسین: دەق + فۆنت + (بۆ نووسینی نوێ) ڕەنگ و قەبارە */
+    private fun textDialog(
+        act: Activity, title: String, old: String?, start: String, startFont: String, startColor: Int?, startSize: Int,
+        extra: List<Pair<String, () -> Unit>>, onOk: (String, String, Int, Int) -> Unit
+    ) {
+        val dlg = AlertDialog.Builder(act).create()
+        val col = column(act)
+        col.addView(Ui.tv(act, title, 17f, Ui.TEXT, true))
+        if (old != null) col.addView(Ui.tv(act, "وەرگێڕانی کۆن: " + old, 12f, Ui.MUTED))
+        val et = Ui.edit(act, "نووسینەکەت")
+        et.setText(start)
+        et.minLines = 2
+        col.addView(et, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        var fontId = startFont
+        val chips = ArrayList<Pair<String, TextView>>()
+        fun mark() {
+            for (c in chips) c.second.background = Ui.round(act, if (c.first == fontId) Ui.ACCENT else Ui.SURFACE2, 14)
+        }
+        for (f in fontList(act)) {
+            val b = Ui.button(act, f.second, false) { fontId = f.first; mark() }
+            b.typeface = font(act, f.first)
+            chips.add(f.first to b)
+        }
+        mark()
+        col.addView(strip(act, chips.map { it.second }))
+
+        var color = startColor ?: Color.BLACK
+        var size = startSize
+        if (startColor != null) {
+            val dots = ArrayList<Pair<Int, TextView>>()
+            fun markColor() {
+                for (d in dots) d.second.text = if (d.first == color) "✓" else " "
+            }
+            val choices = listOf(Color.BLACK, Color.WHITE, Color.RED, Color.YELLOW, Color.BLUE, Color.GREEN, startColor).distinct()
+            for (c in choices) {
+                val d = Ui.tv(act, " ", 16f, if (lum(c) > 140) Color.BLACK else Color.WHITE, true)
+                d.gravity = Gravity.CENTER
+                d.background = Ui.round(act, c, 18)
+                d.layoutParams = ViewGroup.LayoutParams(Ui.dp(act, 36), Ui.dp(act, 36))
+                d.setOnClickListener { color = c; markColor() }
+                dots.add(c to d)
+            }
+            markColor()
+            col.addView(strip(act, dots.map { it.second }))
+            col.addView(Ui.tv(act, "قەبارە", 12f, Ui.MUTED))
+            val seek = SeekBar(act)
+            seek.max = 100
+            seek.progress = size
+            seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, v: Int, user: Boolean) {
+                    size = v
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+            col.addView(seek, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+
+        col.addView(Ui.button(act, "✓ باشە", true) {
+            val t = et.text.toString().trim()
+            if (t.isNotEmpty()) onOk(t, fontId, color, size)
+            dlg.dismiss()
+        })
+        for (x in extra) col.addView(Ui.button(act, x.first, false) { x.second(); dlg.dismiss() })
+        col.addView(Ui.button(act, "پاشگەزبوونەوە", false) { dlg.dismiss() })
+
+        val sv = ScrollView(act)
+        sv.addView(col)
+        dlg.setView(sv)
+        dlg.show()
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.setLayout((act.resources.displayMetrics.widthPixels * 0.94).toInt(), WRAP)
+    }
+
+    /** لاپەڕەی ناوەڕاستی شاشە دەکاتەوە */
     fun openPaint(act: Activity, centerY: Int, items: List<ChItem>, onDone: () -> Unit) {
         if (!ok()) return
         val r = ratio
@@ -446,34 +807,86 @@ object Admin {
                     Toast.makeText(act, "وێنەکە نەکرایەوە", Toast.LENGTH_LONG).show()
                 } else if (!act.isFinishing) {
                     val start = ((centerY - img.y * r) / (img.h * r)).coerceIn(0f, 1f)
-                    showBoard(act, img, bmp, its, start, onDone)
+                    showBoard(act, Board(act, bmp, img, its, start), onDone)
                 }
             }
         }
     }
 
-    private fun showBoard(act: Activity, img: Chapter.Img, bmp: Bitmap, items: List<ChItem>, start: Float, onDone: () -> Unit) {
-        val text = Picture()
-        drawItems(act, text.beginRecording(bmp.width, bmp.height), bmp.width, img, ratio, items)
-        text.endRecording()
-
+    private fun showBoard(act: Activity, board: Board, onDone: () -> Unit) {
         val dlg = Dialog(act, android.R.style.Theme_Black_NoTitleBar)
         val root = LinearLayout(act)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Color.DKGRAY)
-        val board = Board(act, bmp, text, loadStrokes(act, img.src), start)
 
         val dot = View(act)
+        dot.layoutParams = ViewGroup.LayoutParams(Ui.dp(act, 28), Ui.dp(act, 28))
         fun showColor(c: Int) {
             dot.background = Ui.round(act, c, 14)
         }
         showColor(board.color)
-        board.onPicked = { c -> showColor(c) }
+
+        val tools = ArrayList<Pair<Int, TextView>>()
+        fun markTool() {
+            for (t in tools) t.second.background = Ui.round(act, if (t.first == board.tool) Ui.ACCENT else Ui.SURFACE2, 14)
+        }
+        fun tool(id: Int, label: String, hint: String): TextView {
+            val b = Ui.button(act, label, false) {
+                board.tool = id
+                markTool()
+                Toast.makeText(act, hint, Toast.LENGTH_SHORT).show()
+            }
+            tools.add(id to b)
+            return b
+        }
+        board.onPicked = { c -> showColor(c); markTool() }
+
+        board.onNote = { index, nx, ny ->
+            val w = board.bmp.width.toFloat()
+            val old = if (index >= 0) board.notes[index] else null
+            val extra = ArrayList<Pair<String, () -> Unit>>()
+            if (old != null) extra.add("🗑 سڕینەوەی ئەم نووسینە" to {
+                board.remember()
+                board.notes.removeAt(index)
+                board.invalidate()
+            })
+            textDialog(
+                act, "🔤 نووسین", null, old?.text ?: "", old?.font ?: "kfont", old?.color ?: Color.BLACK,
+                if (old != null) ((old.size - 0.015f) * 1000).toInt().coerceIn(0, 100) else 30, extra
+            ) { text, f, c, size ->
+                board.remember()
+                val n = Note(old?.x ?: nx, old?.y ?: ny, text, f, 0.015f + size / 1000f, c)
+                if (old != null) board.notes[index] = n else board.notes.add(n)
+                board.invalidate()
+            }
+        }
+
+        board.onItem = { ci ->
+            val now = board.over[ci]
+            val extra = ArrayList<Pair<String, () -> Unit>>()
+            extra.add("🙈 شاردنەوە (وێنەی ڕەسەن دەربکەوێت)" to {
+                board.remember()
+                board.over[ci] = Over(true, "", "kfont")
+                board.refresh()
+            })
+            if (now != null) extra.add("↩ گەڕاندنەوەی وەرگێڕانی کۆن" to {
+                board.remember()
+                board.over.remove(ci)
+                board.refresh()
+            })
+            textDialog(
+                act, "✍ وەرگێڕانی خۆم", (ci.tr ?: "").trim(), if (now != null && !now.hide) now.text else "",
+                now?.font ?: "kfont", null, 0, extra
+            ) { text, f, _, _ ->
+                board.remember()
+                board.over[ci] = Over(false, text, f)
+                board.refresh()
+            }
+        }
 
         fun bar(): LinearLayout {
             val b = LinearLayout(act)
             b.orientation = LinearLayout.HORIZONTAL
-            b.gravity = Gravity.CENTER_VERTICAL
             b.layoutDirection = View.LAYOUT_DIRECTION_RTL
             b.setBackgroundColor(Ui.SURFACE)
             b.setPadding(Ui.dp(act, 6), Ui.dp(act, 6), Ui.dp(act, 6), Ui.dp(act, 6))
@@ -487,34 +900,50 @@ object Admin {
 
         val top = bar()
         add(top, "✓ پاشەکەوت") {
-            saveStrokes(act, img.src, board.list)
+            board.save()
             dlg.dismiss()
         }
-        add(top, "↶ گەڕانەوە") {
-            if (board.list.isNotEmpty()) board.list.removeAt(board.list.size - 1)
-            board.invalidate()
-        }
+        add(top, "↶ گەڕانەوە") { board.undo() }
         add(top, "✕ داخستن") { dlg.dismiss() }
         root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
         root.addView(board, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        val colors = bar()
-        colors.addView(dot, LinearLayout.LayoutParams(Ui.dp(act, 28), Ui.dp(act, 28)))
-        add(colors, "⬜ سپی") {
-            board.picking = false
-            board.color = Color.WHITE
-            showColor(Color.WHITE)
+        val row1 = strip(
+            act, listOf(
+                tool(BRUSH, "🖌 سپیکردنەوە", "بە پەنجە بۆیاغ بکە"),
+                tool(ERASE, "🧽 لابردنی سپیکردنەوە", "بەسەر سپیکردنەوەکەدا بیهێنە"),
+                tool(TEXT, "🔤 نووسین", "دەست لە وەرگێڕانێک یان شوێنێکی بەتاڵ بدە"),
+                Ui.button(act, "🗑 هەموو سپیکردنەوەکان", false) {
+                    board.remember()
+                    board.strokes.clear()
+                    board.invalidate()
+                }
+            )
+        )
+        row1.setBackgroundColor(Ui.SURFACE)
+        root.addView(row1, LinearLayout.LayoutParams(MATCH, WRAP))
+        markTool()
+
+        fun pickColor(c: Int) {
+            board.tool = BRUSH
+            board.color = c
+            showColor(c)
+            markTool()
         }
-        add(colors, "⬛ ڕەش") {
-            board.picking = false
-            board.color = Color.BLACK
-            showColor(Color.BLACK)
-        }
-        add(colors, "💧 ڕەنگ لە وێنە") {
-            board.picking = true
-            Toast.makeText(act, "دەست لە ڕەنگێکی وێنەکە بدە", Toast.LENGTH_SHORT).show()
-        }
-        root.addView(colors, LinearLayout.LayoutParams(MATCH, WRAP))
+        val row2 = strip(
+            act, listOf(
+                dot,
+                Ui.button(act, "⬜ سپی", false) { pickColor(Color.WHITE) },
+                Ui.button(act, "⬛ ڕەش", false) { pickColor(Color.BLACK) },
+                Ui.button(act, "💧 ڕەنگ لە وێنە", false) {
+                    board.tool = PICK
+                    markTool()
+                    Toast.makeText(act, "دەست لە ڕەنگێکی وێنەکە بدە", Toast.LENGTH_SHORT).show()
+                }
+            )
+        )
+        row2.setBackgroundColor(Ui.SURFACE)
+        root.addView(row2, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val seek = SeekBar(act)
         seek.max = 150
@@ -530,11 +959,15 @@ object Admin {
         })
         root.addView(seek, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        // پاش داخستن چینی سپیکردنەوە لەسەر لاپەڕەکە نوێ دەکرێتەوە
+        // پاش داخستن چینەکانی سەر لاپەڕەکە نوێ دەکرێنەوە
         dlg.setOnDismissListener {
             val box = paintBox
             if (box != null) {
-                for (i in box.childCount - 1 downTo 0) if (box.getChildAt(i) is PaintLayer) box.removeViewAt(i)
+                for (i in box.childCount - 1 downTo 0) {
+                    val v = box.getChildAt(i)
+                    if (v is PaintLayer || v is TopLayer) box.removeViewAt(i)
+                    else v.visibility = View.VISIBLE
+                }
             }
             onDone()
         }
@@ -698,6 +1131,10 @@ object Admin {
         list.sortBy { it.y }
         val its = ArrayList<ChItem>(items)
         for (ci in its) restore(act, ci)
+        val overs = HashMap<ChItem, Over>()
+        for (ci in its) findOver(act, ci)?.let { overs[ci] = it }
+        // خوێندنەوەی پاشەکەوتکراوەکان لە پێشەوە، تا Thread ی PDF دەستی لە cache نەکەوێت
+        for (im in list) loadPage(act, im.src)
         val r = ratio
         val rf = ref
         val uag = ua
@@ -720,8 +1157,10 @@ object Admin {
                         continue
                     }
                     val canvas = Canvas(bmp)
-                    drawStrokes(canvas, loadStrokes(act, img.src), bmp.width.toFloat())
-                    drawItems(act, canvas, bmp.width, img, r, its)
+                    val page = loadPage(act, img.src)
+                    drawStrokes(canvas, page.strokes, bmp.width.toFloat())
+                    drawItems(act, canvas, bmp.width, img, r, its, overs, true)
+                    drawNotes(act, canvas, page.notes, bmp.width.toFloat())
                     out.add(bmp)
                 }
             } catch (e: Throwable) {
@@ -731,7 +1170,7 @@ object Admin {
         }
     }
 
-    private fun drawItems(act: Activity, c: Canvas, bw: Int, img: Chapter.Img, r: Float, items: List<ChItem>) {
+    private fun drawItems(act: Activity, c: Canvas, bw: Int, img: Chapter.Img, r: Float, items: List<ChItem>, over: Map<ChItem, Over>, normal: Boolean) {
         val wPx = img.w * r
         if (wPx <= 0f) return
         val s = bw / wPx
@@ -740,7 +1179,10 @@ object Admin {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         val tf = Fonts.get(act)
         for (ci in items) {
-            val tr = ci.tr ?: continue
+            val ov = over[ci]
+            if (ov != null && ov.hide) continue
+            if (ov == null && !normal) continue
+            val tr = ov?.text ?: ci.tr ?: continue
             if (tr.isEmpty()) continue
             val cx = ci.px + ci.w / 2f
             val cy = ci.py + ci.h / 2f
@@ -760,7 +1202,7 @@ object Admin {
             }
             val text = tr.trim()
             if (text.isEmpty()) continue
-            drawText(c, text, tf, l, t, w, h, ci, s)
+            drawText(c, text, if (ov != null) font(act, ov.font) else tf, l, t, w, h, ci, s)
         }
     }
 
@@ -887,7 +1329,7 @@ def main():
             "val pdfLp = LinearLayout.LayoutParams(WW, WW)",
             "pdfLp.marginEnd = dp(8)",
             "row.addView(pdfBtn, pdfLp)",
-            "val wBtn = Ui.button(act, \"🖌 سپیکردنەوە\", false) { Admin.openPaint(act, web.scrollY + web.height / 2, chItems) { chSync() } }",
+            "val wBtn = Ui.button(act, \"🖌 ستۆدیۆ\", false) { Admin.openPaint(act, web.scrollY + web.height / 2, chItems) { chSync() } }",
             "val wLp = LinearLayout.LayoutParams(WW, WW)",
             "wLp.marginEnd = dp(8)",
             "row.addView(wBtn, wLp)",
@@ -901,7 +1343,7 @@ def main():
         "adminBtns.add(edBtn)",
     )
     need(web, "val snap = ArrayList<Dl.Snap>()", ["Admin.restoreAll(act, chItems)"], "Admin.restoreAll(")
-    need(web, "if (chItems.isEmpty()) return", ["Admin.syncPaint(act, chOverlay, web.scrollX, web.scrollY)"], "Admin.syncPaint(")
+    need(web, "if (chItems.isEmpty()) return", ["Admin.syncPaint(act, chOverlay, web.scrollX, web.scrollY, chItems)"], "Admin.syncPaint(")
     need(web, "ci.view = v", ["Admin.hook(act, v, ci) { chSync() } // admin-sync"], "// admin-sync")
     need(web, "if (!loaded) {", ["adminShow() // admin-onshown"], "// admin-onshown")
     need(
