@@ -117,6 +117,103 @@ object ArtFill {
         return pass(pass(a, true), false)
     }
 
+    /**
+     * پانێڵی ڕەش/تاریک: پیتەکانی دەرەوەی سنووری ML Kit ـیش (وەک "A" یان "OUT.") لادەبات.
+     * تەنها کاتێک فراوان دەبێت کە دەوروبەرەکەی بە تەواوی یەک ڕەنگ بێت، و شتی گەورە (وێنە) هەرگیز ناسڕێتەوە.
+     */
+    fun dark(bmp: Bitmap, box: Rect): FillResult? {
+        return try {
+            darkFill(bmp, box)
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private fun darkFill(bmp: Bitmap, box: Rect): FillResult? {
+        val bh = box.height()
+        for (f in floatArrayOf(2f, 1.4f, 1f, 0.7f, 0.45f, 0.2f, 0f)) {
+            val gx = maxOf(8, (bh * f * 1.2f).toInt())
+            val gy = maxOf(8, (bh * f).toInt())
+            val l = maxOf(0, box.left - gx)
+            val t = maxOf(0, box.top - gy)
+            val r = minOf(bmp.width, box.right + gx)
+            val b = minOf(bmp.height, box.bottom + gy)
+            val w = r - l
+            val h = b - t
+            if (w < 8 || h < 8 || w * h > 1500000) continue
+            val src = IntArray(w * h)
+            bmp.getPixels(src, 0, w, l, t, w, h)
+            val ring = IntArray(2 * w + 2 * h)
+            var k = 0
+            for (x in 0 until w) { ring[k++] = src[x]; ring[k++] = src[(h - 1) * w + x] }
+            for (y in 0 until h) { ring[k++] = src[y * w]; ring[k++] = src[y * w + w - 1] }
+            fun median(ch: (Int) -> Int): Int {
+                val a = IntArray(ring.size) { ch(ring[it]) }
+                a.sort()
+                return a[a.size / 2]
+            }
+            val mr = median { Color.red(it) }
+            val mg = median { Color.green(it) }
+            val mb = median { Color.blue(it) }
+            if ((mr + mg + mb) / 3 >= 50) return null
+            fun diff(c: Int): Int = maxOf(abs(Color.red(c) - mr), abs(Color.green(c) - mg), abs(Color.blue(c) - mb))
+            val same = ring.count { diff(it) <= 18 }
+            if (same < ring.size * (if (f == 0f) 0.88f else 0.97f)) continue
+
+            val ink = BooleanArray(w * h) { diff(src[it]) > 28 }
+            val seen = BooleanArray(w * h)
+            val queue = IntArray(w * h)
+            val out = IntArray(w * h)
+            val bg = Color.rgb(mr, mg, mb)
+            val maxH = bh * 1.3f + 16f
+            val maxW = maxOf(box.width() * 0.6f, bh * 1.6f)
+            var x0 = w
+            var y0 = h
+            var x1 = -1
+            var y1 = -1
+            for (start in 0 until w * h) {
+                if (!ink[start] || seen[start]) continue
+                var head = 0
+                var tail = 0
+                queue[tail++] = start
+                seen[start] = true
+                var cl = w
+                var ct = h
+                var cr = 0
+                var cb = 0
+                while (head < tail) {
+                    val p = queue[head++]
+                    val x = p % w
+                    val y = p / w
+                    cl = minOf(cl, x); cr = maxOf(cr, x); ct = minOf(ct, y); cb = maxOf(cb, y)
+                    for (yy in maxOf(0, y - 1)..minOf(h - 1, y + 1)) for (xx in maxOf(0, x - 1)..minOf(w - 1, x + 1)) {
+                        val q = yy * w + xx
+                        if (ink[q] && !seen[q]) { seen[q] = true; queue[tail++] = q }
+                    }
+                }
+                if (cb - ct > maxH || cr - cl > maxW) continue // وێنە یان هێڵی پانێڵە
+                for (i in 0 until tail) {
+                    val x = queue[i] % w
+                    val y = queue[i] / w
+                    for (yy in maxOf(0, y - 6)..minOf(h - 1, y + 6)) for (xx in maxOf(0, x - 6)..minOf(w - 1, x + 6)) {
+                        out[yy * w + xx] = bg
+                    }
+                }
+                x0 = minOf(x0, maxOf(0, cl - 6)); y0 = minOf(y0, maxOf(0, ct - 6))
+                x1 = maxOf(x1, minOf(w - 1, cr + 6)); y1 = maxOf(y1, minOf(h - 1, cb + 6))
+            }
+            if (x1 < 0) return null
+            val cw = x1 - x0 + 1
+            val ch = y1 - y0 + 1
+            val crop = IntArray(cw * ch) { out[(it / cw + y0) * w + it % cw + x0] }
+            return FillResult(
+                Bitmap.createBitmap(crop, cw, ch, Bitmap.Config.ARGB_8888),
+                Rect(l + x0, t + y0, l + x1 + 1, t + y1 + 1)
+            )
+        }
+        return null
+    }
+
     /** پشتەوەی ساف یان گرادیەنت (ڕەش، ئاسمان...): پیتە گەورە و ئەستوورەکانیش بە تەواوی لادەچن */
     private fun smooth(bmp: Bitmap, box: Rect): FillResult? {
         val l = maxOf(0, box.left - 8)
@@ -180,8 +277,8 @@ object ArtFill {
     private fun textured(bmp: Bitmap, box: Rect): FillResult? {
         val m = (box.height() * 0.4f).toInt().coerceIn(24, 90)
         val area = (box.width() + 2 * m).toLong() * (box.height() + 2 * m)
-        if (area <= 250000L) return work(bmp, box)
-        val f = Math.sqrt(area / 230000.0).toFloat()
+        if (area <= 420000L) return work(bmp, box)
+        val f = Math.sqrt(area / 400000.0).toFloat()
         val small = Bitmap.createScaledBitmap(bmp, (bmp.width / f).toInt(), (bmp.height / f).toInt(), true)
         val sbox = Rect((box.left / f).toInt(), (box.top / f).toInt(), (box.right / f).toInt(), (box.bottom / f).toInt())
         val res = work(small, sbox)
@@ -199,7 +296,7 @@ object ArtFill {
         val b = minOf(bmp.height, box.bottom + m)
         val w = r - l
         val h = b - t
-        if (w < 8 || h < 8 || w * h > 300000) return null
+        if (w < 8 || h < 8 || w * h > 500000) return null
         val n = w * h
         val src = IntArray(n)
         bmp.getPixels(src, 0, w, l, t, w, h)
@@ -227,11 +324,12 @@ object ArtFill {
             sum[k][1] += Color.green(c).toLong()
             sum[k][2] += Color.blue(c).toLong()
         }
+        val total = cnt.sum()
         val cols = ArrayList<IntArray>()
         for (k in (0 until 216).sortedByDescending { cnt[it] }) {
-            if (cnt[k] == 0 || cols.size == 2) break
+            if (cnt[k] == 0 || cols.size == 4 || (cols.size >= 2 && cnt[k] < total / 25)) break
             val c = IntArray(3) { (sum[k][it] / cnt[k]).toInt() }
-            if (cols.all { o -> maxOf(abs(o[0] - c[0]), abs(o[1] - c[1]), abs(o[2] - c[2])) > 90 }) cols.add(c)
+            if (cols.all { o -> maxOf(abs(o[0] - c[0]), abs(o[1] - c[1]), abs(o[2] - c[2])) > 70 }) cols.add(c)
         }
         val core = BooleanArray(n)
         for (i in 0 until n) if (strong[i]) {
@@ -434,7 +532,7 @@ object ArtFill {
             for (i in 0 until n) if (target[i]) {
                 val x = i % w
                 val y = i / w
-                val g = Math.exp(-nd[i] / 2400.0).toFloat() + 1e-4f
+                val g = Math.exp(-nd[i] / (if (itn == em - 1) 250.0 else 2400.0)).toFloat() + 1e-12f
                 for (dy in -P..P) for (dx in -P..P) {
                     val xx = x + dx
                     val yy = y + dy
@@ -2125,6 +2223,7 @@ def main():
     need(web, "if (!gem && ci.gem) return", ["if (ci.locked) return"], "ci.locked")
 
     # ---- لەسەر وێنە تەنها پیتەکان بسڕەرەوە، نەک چوارگۆشە
+    need(speed, "if (w * h > 700000) return null", ["ArtFill.dark(bmp, box)?.let { return it }"], "ArtFill.dark(bmp, box)")
     need(speed, "if (w * h > 700000) return null", ["if (w * h > 700000) return ArtFill.build(bmp, box) // big"], "ArtFill.build(bmp, box) // big")
     need(speed, "val thr = if (uniform)", ["if (!uniform) return ArtFill.build(bmp, box)"], "!uniform) return ArtFill")
     need(speed, "if (ink > 30 && gone < ink * 0.6)", ["if (ink > 30 && gone < ink * 0.6) return ArtFill.build(bmp, box) // art"], "ArtFill.build(bmp, box) // art")
