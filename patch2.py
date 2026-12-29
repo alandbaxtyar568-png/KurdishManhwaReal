@@ -2054,6 +2054,20 @@ def main():
     need(speed, "val thr = if (uniform)", ["if (!uniform) return ArtFill.build(bmp, box)"], "!uniform) return ArtFill")
     need(speed, "if (ink > 30 && gone < ink * 0.6)", ["if (ink > 30 && gone < ink * 0.6) return ArtFill.build(bmp, box) // art"], "ArtFill.build(bmp, box) // art")
 
+    # ---- چوونەژوورەوەی بێدەنگ ئەگەر وەڵامی نەبوو، دوای ١٠ چرکە دوگمەکە دەردەکەوێت
+    insert_before(
+        BASE + "/Auth.kt", "Auth.signIn(act, true) { err ->",
+        [
+            "col.postDelayed({",
+            "    if (gate === col && btn.visibility != View.VISIBLE) {",
+            "        btn.visibility = View.VISIBLE",
+            "        status.text = \"ئینتەرنێت خاوە یان وەڵام نەهات. دووبارە هەوڵبدەرەوە.\"",
+            "    }",
+            "}, 10000L) // login-timeout",
+        ],
+        "// login-timeout",
+    )
+
     if not all(results):
         for p, text in saved.items():
             write(p, text)
