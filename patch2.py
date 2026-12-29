@@ -335,6 +335,18 @@ object Admin {
         val layer = c.saveLayer(null, null)
         for (st in list) {
             if (st.pts.size < 2) continue
+            if (st.size < 0f) {
+                p.xfermode = null
+                p.color = st.color
+                p.style = Paint.Style.FILL
+                var k = 0
+                while (k + 2 < st.pts.size) {
+                    val y = st.pts[k + 2] * width
+                    c.drawRect(st.pts[k] * width, y, st.pts[k + 1] * width, y - st.size * width * 1.5f, p)
+                    k += 3
+                }
+                continue
+            }
             p.xfermode = if (st.color == 0) erase else null
             p.color = if (st.color == 0) Color.BLACK else st.color
             val w = st.size * width
@@ -478,6 +490,8 @@ object Admin {
     private const val ERASE = 1
     private const val TEXT = 2
     private const val PICK = 3
+    private const val BUBBLE = 4
+    private const val LINE = 5
 
     private class State(val strokes: List<Stroke>, val notes: List<Note>, val over: Map<ChItem, Over>)
 
@@ -576,6 +590,31 @@ object Admin {
             canvas.restore()
         }
 
+        /** بڵق یان دێڕێک بە یەک دەستلێدان دەسڕێتەوە، وەرگێڕانە کوردییەکەشی دەشارێتەوە */
+        private fun wipeAt(x: Int, y: Int, line: Boolean) {
+            val s = bmp.width / (img.w * ratio)
+            val tapped = items.filter { itemRect(it, s)?.contains(x.toFloat(), y.toFloat()) == true }
+            val result = try { wipeText(bmp, x, y, line) } catch (e: OutOfMemoryError) { null }
+            val hide = ArrayList<ChItem>(tapped)
+            if (result != null && !line) {
+                for (ci in items) {
+                    val rc = itemRect(ci, s) ?: continue
+                    val ix = rc.centerX().toInt()
+                    val iy = rc.centerY().toInt() - result.top
+                    val j = iy * bmp.width + ix
+                    if (ix in 0 until bmp.width && iy >= 0 && j < result.inside.size && result.inside[j].toInt() != 0) hide.add(ci)
+                }
+            }
+            if (hide.isEmpty() && (result == null || result.strokes.isEmpty())) {
+                Toast.makeText(act, "نووسین نەدۆزرایەوە. دەست لە ناو بڵقەکە بدە، یان فڵچە بەکاربێنە", Toast.LENGTH_SHORT).show()
+                return
+            }
+            remember()
+            if (result != null) strokes.addAll(result.strokes)
+            for (ci in hide) over[ci] = Over(true, "", "kfont")
+            refresh()
+        }
+
         private fun toImage(x: Float, y: Float): FloatArray {
             m.invert(inv)
             val a = floatArrayOf(x, y)
@@ -663,7 +702,9 @@ object Admin {
                     cur = null
                     val a = toImage(e.x, e.y)
                     if (!multi && !moved) {
-                        if (tool == PICK) {
+                        if (tool == BUBBLE || tool == LINE) {
+                            wipeAt(a[0].toInt(), a[1].toInt(), tool == LINE)
+                        } else if (tool == PICK) {
                             val x = a[0].toInt()
                             val y = a[1].toInt()
                             if (x >= 0 && y >= 0 && x < bmp.width && y < bmp.height) {
@@ -683,6 +724,237 @@ object Admin {
             invalidate()
             return true
         }
+    }
+
+    // ------------------------------------------------------------------ سڕینەوە بە یەک دەستلێدان
+
+    private fun diff(a: Int, b: Int): Int = maxOf(
+        Math.abs((a shr 16 and 255) - (b shr 16 and 255)),
+        Math.abs((a shr 8 and 255) - (b shr 8 and 255)),
+        Math.abs((a and 255) - (b and 255))
+    )
+
+    private class Wipe(val strokes: List<Stroke>, val inside: ByteArray, val top: Int, val rows: IntRange?)
+
+    /**
+     * پاشبنەمای بڵقەکە دەدۆزێتەوە، پاشان هەرچی لەناویدا گیرۆدە بووە (پیتەکان) بە ڕەنگی دەوروبەری دەیسڕێتەوە.
+     * line = true تەنها ئەو دێڕەی پەنجەی لێدراوە.
+     */
+    private fun wipeText(bmp: Bitmap, tx: Int, ty: Int, line: Boolean): Wipe? {
+        val w = bmp.width
+        if (tx < 0 || ty < 0 || tx >= w || ty >= bmp.height) return null
+        val y0 = maxOf(0, ty - w)
+        val h = minOf(bmp.height, ty + w) - y0
+        val n = w * h
+        val px = IntArray(n)
+        bmp.getPixels(px, 0, w, 0, y0, w, h)
+        val cy = ty - y0
+
+        // ڕەنگی پاشبنەما = باوترین ڕەنگی دەوروبەری پەنجە
+        val count = HashMap<Int, Int>()
+        for (y in maxOf(0, cy - 30) until minOf(h, cy + 31) step 2) {
+            for (x in maxOf(0, tx - 30) until minOf(w, tx + 31) step 2) {
+                val k = px[y * w + x] and 0xF0F0F0
+                count[k] = (count[k] ?: 0) + 1
+            }
+        }
+        val bg = (count.maxByOrNull { it.value }?.key ?: return null) or 0x080808
+        var seed = -1
+        var rad = 0
+        while (seed < 0 && rad < 80) {
+            for (dy in -rad..rad) {
+                for (dx in -rad..rad) {
+                    if (seed >= 0 || (Math.abs(dx) != rad && Math.abs(dy) != rad)) continue
+                    val x = tx + dx
+                    val y = cy + dy
+                    if (x in 0 until w && y in 0 until h && diff(px[y * w + x], bg) < 20) seed = y * w + x
+                }
+            }
+            rad++
+        }
+        if (seed < 0) return null
+
+        val mask = ByteArray(n)
+        val stack = IntArray(n)
+        var sp = 0
+        var area = 0
+        var l = seed % w
+        var r = l
+        var t = seed / w
+        var b = t
+        mask[seed] = 1
+        stack[sp++] = seed
+        while (sp > 0) {
+            val i = stack[--sp]
+            val x = i % w
+            val y = i / w
+            area++
+            if (x < l) l = x
+            if (x > r) r = x
+            if (y < t) t = y
+            if (y > b) b = y
+            fun grow(j: Int) {
+                if (mask[j].toInt() == 0 && diff(px[j], px[i]) < 14 && diff(px[j], bg) < 130) {
+                    mask[j] = 1
+                    stack[sp++] = j
+                }
+            }
+            if (x > 0) grow(i - 1)
+            if (x < w - 1) grow(i + 1)
+            if (y > 0) grow(i - w)
+            if (y < h - 1) grow(i + w)
+        }
+        // پاشبنەمای لاپەڕە خۆیەتی، بڵق نییە
+        if (l == 0 && r == w - 1 && area > n * 0.45) return null
+
+        // دەرەوە = ئەوەی لە لێواری چوارچێوەکەوە پێی دەگەیت بێ تێپەڕبوون بە پاشبنەمادا
+        val out = ByteArray(n)
+        fun push(x: Int, y: Int) {
+            val j = y * w + x
+            if (mask[j].toInt() == 0 && out[j].toInt() == 0) {
+                out[j] = 1
+                stack[sp++] = j
+            }
+        }
+        for (x in l..r) {
+            push(x, t)
+            push(x, b)
+        }
+        for (y in t..b) {
+            push(l, y)
+            push(r, y)
+        }
+        while (sp > 0) {
+            val i = stack[--sp]
+            val x = i % w
+            val y = i / w
+            if (x > l) push(x - 1, y)
+            if (x < r) push(x + 1, y)
+            if (y > t) push(x, y - 1)
+            if (y < b) push(x, y + 1)
+        }
+
+        // هەر کونێک بچووک بێت پیتە؛ شتی گەورە (وێنە) دەستی لێ نادرێت
+        val done = ByteArray(n)
+        val letter = ByteArray(n)
+        val comp = IntArray(n)
+        val rows = BooleanArray(h)
+        for (y in t..b) {
+            for (x in l..r) {
+                val s = y * w + x
+                if (mask[s].toInt() != 0 || out[s].toInt() != 0 || done[s].toInt() != 0) continue
+                var size = 0
+                var k = 0
+                comp[size++] = s
+                done[s] = 1
+                var minX = x
+                var maxX = x
+                var minY = y
+                var maxY = y
+                while (k < size) {
+                    val c = comp[k++]
+                    val cx = c % w
+                    val cyy = c / w
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cyy < minY) minY = cyy
+                    if (cyy > maxY) maxY = cyy
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val nx = cx + dx
+                            val ny = cyy + dy
+                            if (nx < l || nx > r || ny < t || ny > b) continue
+                            val j = ny * w + nx
+                            if (mask[j].toInt() == 0 && out[j].toInt() == 0 && done[j].toInt() == 0) {
+                                done[j] = 1
+                                comp[size++] = j
+                            }
+                        }
+                    }
+                }
+                if (maxY - minY <= w * 0.15 && maxX - minX <= w * 0.5) {
+                    for (i in 0 until size) {
+                        letter[comp[i]] = 1
+                        rows[comp[i] / w] = true
+                    }
+                }
+            }
+        }
+
+        var from = t
+        var to = b
+        var band: IntRange? = null
+        if (line) {
+            var near = -1
+            for (y in 0 until h) {
+                if (rows[y] && (near < 0 || Math.abs(y - cy) < Math.abs(near - cy))) near = y
+            }
+            if (near < 0 || Math.abs(near - cy) > w * 0.05) return null
+            var a = near
+            var z = near
+            while ((a - 1 >= 0 && rows[a - 1]) || (a - 2 >= 0 && rows[a - 2])) a--
+            while ((z + 1 < h && rows[z + 1]) || (z + 2 < h && rows[z + 2])) z++
+            from = a
+            to = z
+            band = (a + y0)..(z + y0)
+        }
+
+        val d = maxOf(2, w / 360)
+        val paint = ByteArray(n)
+        for (y in from..to) {
+            for (x in l..r) {
+                if (letter[y * w + x].toInt() == 0) continue
+                for (dy in -d..d) {
+                    for (dx in -d..d) {
+                        val nx = x + dx
+                        val ny = y + dy
+                        if (nx in 0 until w && ny in 0 until h && out[ny * w + nx].toInt() == 0) paint[ny * w + nx] = 1
+                    }
+                }
+            }
+        }
+
+        // هەر پارچەیەک ڕەنگی لای ڕاست و چەپی خۆی وەردەگرێت (بۆ بڵقی ڕەنگی لێڵ)
+        val byColor = HashMap<Int, ArrayList<Float>>()
+        val fw = w.toFloat()
+        for (y in 0 until h) {
+            var x = 0
+            while (x < w) {
+                if (paint[y * w + x].toInt() == 0) {
+                    x++
+                    continue
+                }
+                val s = x
+                while (x < w && paint[y * w + x].toInt() != 0) x++
+                var red = 0
+                var green = 0
+                var blue = 0
+                var m = 0
+                for (q in intArrayOf(s - 1, s - 2, x, x + 1)) {
+                    if (q < 0 || q >= w) continue
+                    val j = y * w + q
+                    if (mask[j].toInt() == 0 || paint[j].toInt() != 0) continue
+                    red += px[j] shr 16 and 255
+                    green += px[j] shr 8 and 255
+                    blue += px[j] and 255
+                    m++
+                }
+                val c = if (m > 0) Color.rgb(red / m, green / m, blue / m) else Color.rgb(bg shr 16 and 255, bg shr 8 and 255, bg and 255)
+                val list = byColor.getOrPut(c or 0x030303) { ArrayList() }
+                list.add(s / fw)
+                list.add(x / fw)
+                list.add((y + y0) / fw)
+            }
+        }
+        val strokes = byColor.map { Stroke(it.key, -1f / fw, it.value) }
+
+        val inside = ByteArray(n)
+        for (y in t..b) {
+            for (x in l..r) {
+                if (out[y * w + x].toInt() == 0) inside[y * w + x] = 1
+            }
+        }
+        return Wipe(strokes, inside, y0, band)
     }
 
     private fun column(act: Activity): LinearLayout {
@@ -912,6 +1184,8 @@ object Admin {
 
         val row1 = strip(
             act, listOf(
+                tool(BUBBLE, "🫧 سڕینەوەی بڵق", "دەست لە ناو بڵقەکە بدە"),
+                tool(LINE, "➖ سڕینەوەی دێڕ", "دەست لە دێڕەکە بدە"),
                 tool(BRUSH, "🖌 سپیکردنەوە", "بە پەنجە بۆیاغ بکە"),
                 tool(ERASE, "🧽 لابردنی سپیکردنەوە", "بەسەر سپیکردنەوەکەدا بیهێنە"),
                 tool(TEXT, "🔤 نووسین", "دەست لە وەرگێڕانێک یان شوێنێکی بەتاڵ بدە"),
