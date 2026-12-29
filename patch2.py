@@ -33,7 +33,6 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.graphics.pdf.PdfDocument
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -48,6 +47,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.io.FileOutputStream
 
@@ -63,8 +67,6 @@ object Admin {
     @Volatile var ref = ""
     @Volatile var ua = ""
 
-    private const val MAXH = 4000
-    private const val PART_PIXELS = 40_000_000L // زۆرترین پیکسڵ لە یەک PDF دا
     private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -902,10 +904,10 @@ object Admin {
         add(top, "✓ پاشەکەوت") {
             board.save()
             dlg.dismiss()
+            Toast.makeText(act, "✓ پاشەکەوت کرا. بۆ یەک فایل «📄 PDF» دابگرە", Toast.LENGTH_LONG).show()
         }
         add(top, "↶ گەڕانەوە") { board.undo() }
         add(top, "✕ داخستن") { dlg.dismiss() }
-        root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
         root.addView(board, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         val row1 = strip(
@@ -959,6 +961,15 @@ object Admin {
         })
         root.addView(seek, LinearLayout.LayoutParams(MATCH, WRAP))
 
+        root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // Android 15: ناوەڕۆک نەچێتە ژێر شریتی سەرەوە و خوارەوەی مۆبایل
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(b.left, b.top, b.right, b.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
         // پاش داخستن چینەکانی سەر لاپەڕەکە نوێ دەکرێنەوە
         dlg.setOnDismissListener {
             val box = paintBox
@@ -975,18 +986,17 @@ object Admin {
         dlg.show()
     }
 
-    // ------------------------------------------------------------------ PDF
+    // ------------------------------------------------------------------ PDF (یەک فایل، کوالێتی 4K)
+
+    private const val OUT_W = 2160     // پانی لاپەڕە (4K بە ستوونی)
+    private const val SLICE = 3200     // بەرزی هەر لاپەڕەیەک، تا میمۆری پڕ نەبێت
 
     private class Prog(val dlg: AlertDialog, val tv: TextView)
 
     private fun prog(act: Activity, text: String): Prog {
         val dlg = AlertDialog.Builder(act).create()
         dlg.setCancelable(false)
-        val col = LinearLayout(act)
-        col.orientation = LinearLayout.VERTICAL
-        col.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        col.setPadding(Ui.dp(act, 18), Ui.dp(act, 18), Ui.dp(act, 18), Ui.dp(act, 18))
-        col.background = Ui.round(act, Ui.SURFACE, 22)
+        val col = column(act)
         col.addView(Ui.tv(act, "📄 دروستکردنی PDF", 17f, Ui.TEXT, true))
         val tv = Ui.tv(act, text, 13f, Ui.ACCENT2)
         tv.setPadding(0, Ui.dp(act, 10), 0, 0)
@@ -1003,44 +1013,68 @@ object Admin {
         return if (s.isBlank()) "chapter" else s
     }
 
-    private fun decode(bytes: ByteArray, maxW: Int): Bitmap? {
-        return try {
-            val bo = BitmapFactory.Options()
-            bo.inJustDecodeBounds = true
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bo)
-            if (bo.outWidth <= 0 || bo.outHeight <= 0) return null
-            var s = 1
-            while (bo.outWidth / (s * 2) >= maxW) s *= 2
-            val o = BitmapFactory.Options()
-            o.inSampleSize = s
-            val src = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o) ?: return null
-            val w = minOf(src.width, maxW)
-            val h = (src.height.toLong() * w / src.width).toInt().coerceAtLeast(1)
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
-            val c = Canvas(out)
-            c.drawColor(Color.WHITE)
-            c.drawBitmap(src, null, Rect(0, 0, w, h), Paint(Paint.FILTER_BITMAP_FLAG))
-            src.recycle()
-            out
-        } catch (e: Throwable) {
-            null
+    /** PDF ـێک کە لاپەڕە بە لاپەڕە ڕاستەوخۆ دەنووسرێت، بۆیە چاپتەرەکە هەرچەند درێژ بێت یەک فایلە */
+    private class PdfFile(file: File) {
+        private val out = BufferedOutputStream(FileOutputStream(file))
+        private var pos = 0L
+        private val offsets = HashMap<Int, Long>()
+        private val pages = ArrayList<Int>()
+        private var next = 3 // 1 = catalog, 2 = pages
+
+        private fun raw(b: ByteArray) {
+            out.write(b)
+            pos += b.size
+        }
+
+        private fun text(s: String) = raw(s.toByteArray(Charsets.US_ASCII))
+
+        private fun obj(id: Int, body: String) {
+            offsets[id] = pos
+            text("$id 0 obj\n$body\nendobj\n")
+        }
+
+        private fun stream(id: Int, dict: String, data: ByteArray) {
+            offsets[id] = pos
+            text("$id 0 obj\n<< $dict /Length ${data.size} >>\nstream\n")
+            raw(data)
+            text("\nendstream\nendobj\n")
+        }
+
+        fun start() = text("%PDF-1.4\n")
+
+        fun page(bmp: Bitmap) {
+            val jpg = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 93, jpg)
+            val img = next++
+            val content = next++
+            val page = next++
+            val w = bmp.width
+            val h = bmp.height
+            stream(img, "/Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpg.toByteArray())
+            stream(content, "", "q $w 0 0 $h 0 0 cm /I Do Q".toByteArray(Charsets.US_ASCII))
+            obj(page, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Resources << /XObject << /I $img 0 R >> >> /Contents $content 0 R >>")
+            pages.add(page)
+        }
+
+        val count: Int get() = pages.size
+
+        fun finish() {
+            obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+            obj(2, "<< /Type /Pages /Count ${pages.size} /Kids [${pages.joinToString(" ") { "$it 0 R" }}] >>")
+            val xref = pos
+            text("xref\n0 $next\n0000000000 65535 f \n")
+            for (i in 1 until next) text(String.format(Locale.US, "%010d 00000 n \n", offsets[i] ?: 0L))
+            text("trailer\n<< /Size $next /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+            out.close()
+        }
+
+        fun abort() {
+            try { out.close() } catch (e: Throwable) { }
         }
     }
 
-    private fun addPages(pdf: PdfDocument, bmp: Bitmap, counter: IntArray) {
-        var y = 0
-        while (y < bmp.height) {
-            val sh = minOf(MAXH, bmp.height - y)
-            counter[0]++
-            val page = pdf.startPage(PdfDocument.PageInfo.Builder(bmp.width, sh, counter[0]).create())
-            page.canvas.drawBitmap(bmp, Rect(0, y, bmp.width, y + sh), Rect(0, 0, bmp.width, sh), null)
-            pdf.finishPage(page)
-            y += sh
-        }
-    }
-
-    /** شوێنی پاشەکەوتکردن دەگەڕێنێتەوە، یان null ئەگەر سەرکەوتوو نەبوو */
-    private fun savePdf(act: Activity, pdf: PdfDocument, fileName: String): String? {
+    /** فایلە تەواوبووەکە دەباتە Downloads ، شوێنەکەی دەگەڕێنێتەوە */
+    private fun publish(act: Activity, tmp: File, fileName: String): String? {
         return try {
             if (Build.VERSION.SDK_INT >= 29) {
                 val cv = ContentValues()
@@ -1050,7 +1084,7 @@ object Admin {
                 val uri = act.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return null
                 try {
                     val os = act.contentResolver.openOutputStream(uri) ?: throw java.io.IOException("no stream")
-                    os.use { pdf.writeTo(it) }
+                    os.use { o -> tmp.inputStream().use { it.copyTo(o) } }
                 } catch (e: Throwable) {
                     act.contentResolver.delete(uri, null, null)
                     throw e
@@ -1059,7 +1093,7 @@ object Admin {
             } else {
                 val d = File(act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "KurdishManhwa")
                 d.mkdirs()
-                FileOutputStream(File(d, fileName)).use { pdf.writeTo(it) }
+                tmp.copyTo(File(d, fileName), true)
                 d.absolutePath
             }
         } catch (e: Throwable) {
@@ -1067,60 +1101,7 @@ object Admin {
         }
     }
 
-    /** وێنەکان یەک یەک وەردەگرێت؛ چاپتەری درێژ دەکات بە چەند بەشێک بۆ ئەوەی میمۆری پڕ نەبێت */
-    private class Writer(val act: Activity, val name: String) {
-        private var pdf = PdfDocument()
-        private val counter = intArrayOf(0)
-        private var pixels = 0L
-        private var parts = 0
-        var where: String? = null
-        var failed = false
-
-        fun add(bmp: Bitmap) {
-            val px = bmp.width.toLong() * bmp.height
-            if (counter[0] > 0 && pixels + px > PART_PIXELS) flush(false)
-            addPages(pdf, bmp, counter)
-            pixels += px
-            bmp.recycle()
-        }
-
-        private fun flush(last: Boolean) {
-            if (counter[0] > 0) {
-                parts++
-                val suffix = if (last && parts == 1) "" else " - " + parts
-                val w = savePdf(act, pdf, safeName(name) + suffix + ".pdf")
-                if (w == null) failed = true else where = w
-            }
-            pdf.close()
-            if (!last) {
-                pdf = PdfDocument()
-                counter[0] = 0
-                pixels = 0L
-            }
-        }
-
-        fun finish(p: Prog, missing: Int, total: Int, crashed: Boolean) {
-            if (!crashed) {
-                try { flush(true) } catch (e: Throwable) { failed = true }
-            } else {
-                try { pdf.close() } catch (e: Throwable) { }
-            }
-            val msg = when {
-                crashed || failed -> "✗ PDF تەواو نەبوو (لەوانەیە میمۆری یان شوێن پڕ بێت)"
-                where == null -> "PDF دروست نەکرا: هیچ وێنەیەک نەهات"
-                else -> {
-                    val head = if (missing > 0) "⚠ " + missing + " وێنە لە " + total + " وێنە نەهاتن، PDF ناتەواوە" else "✓ PDF پاشەکەوت کرا"
-                    head + (if (parts > 1) " (" + parts + " بەش)" else "") + ":\n" + where
-                }
-            }
-            Net.ui.post {
-                try { p.dlg.dismiss() } catch (e: Throwable) { }
-                Toast.makeText(act, msg, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    /** چاپتەری وەرگێڕدراو (دەقی کوردی لەسەر وێنەکان) دەکات بە PDF */
+    /** هەموو چاپتەری وەرگێڕدراو دەکات بە یەک PDF */
     fun exportTranslated(act: Activity, title: String, items: List<ChItem>) {
         if (!ok()) return
         val list = ArrayList<Chapter.Img>(imgs)
@@ -1133,8 +1114,9 @@ object Admin {
         for (ci in its) restore(act, ci)
         val overs = HashMap<ChItem, Over>()
         for (ci in its) findOver(act, ci)?.let { overs[ci] = it }
-        // خوێندنەوەی پاشەکەوتکراوەکان لە پێشەوە، تا Thread ی PDF دەستی لە cache نەکەوێت
-        for (im in list) loadPage(act, im.src)
+        // خوێندنەوەی پاشەکەوتکراوەکان و فۆنتەکان لە پێشەوە، تا Thread ی PDF دەستی لە cache نەکەوێت
+        val saved = list.map { loadPage(act, it.src) }
+        fontList(act)
         val r = ratio
         val rf = ref
         val uag = ua
@@ -1142,31 +1124,64 @@ object Admin {
         val cookies = list.map { cm.getCookie(it.src) }
         val p = prog(act, "...")
         Net.io.execute {
-            val out = Writer(act, title)
+            val tmp = File(act.cacheDir, "export.pdf")
+            var pdf: PdfFile? = null
             var missing = 0
-            var crashed = false
+            var where: String? = null
             try {
+                val doc = PdfFile(tmp)
+                pdf = doc
+                doc.start()
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
                 for ((i, img) in list.withIndex()) {
                     Net.ui.post { p.tv.text = "وێنە " + (i + 1) + " / " + list.size }
                     // ئەگەر دانەبەزی جارێکی تر هەوڵ دەدات
                     val bytes = Chapter.fetch(img.src, rf, uag, cookies[i])
                         ?: Chapter.fetch(img.src, rf, uag, cookies[i])
-                    val bmp = if (bytes == null) null else decode(bytes, 800)
-                    if (bmp == null) {
+                    val src = if (bytes == null) null else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (src == null) {
                         missing++
                         continue
                     }
-                    val canvas = Canvas(bmp)
-                    val page = loadPage(act, img.src)
-                    drawStrokes(canvas, page.strokes, bmp.width.toFloat())
-                    drawItems(act, canvas, bmp.width, img, r, its, overs, true)
-                    drawNotes(act, canvas, page.notes, bmp.width.toFloat())
-                    out.add(bmp)
+                    val total = (src.height.toLong() * OUT_W / src.width).toInt().coerceAtLeast(1)
+                    var y = 0
+                    while (y < total) {
+                        val h = minOf(SLICE, total - y)
+                        val out = Bitmap.createBitmap(OUT_W, h, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(out)
+                        c.drawColor(Color.WHITE)
+                        c.translate(0f, -y.toFloat())
+                        c.drawBitmap(src, null, Rect(0, 0, OUT_W, total), paint)
+                        drawStrokes(c, saved[i].strokes, OUT_W.toFloat())
+                        drawItems(act, c, OUT_W, img, r, its, overs, true)
+                        drawNotes(act, c, saved[i].notes, OUT_W.toFloat())
+                        doc.page(out)
+                        out.recycle()
+                        y += h
+                    }
+                    src.recycle()
+                }
+                if (doc.count > 0) {
+                    doc.finish()
+                    where = publish(act, tmp, safeName(title) + ".pdf")
+                } else {
+                    doc.abort()
                 }
             } catch (e: Throwable) {
-                crashed = true
+                pdf?.abort()
+                where = null
             }
-            out.finish(p, missing, list.size, crashed)
+            tmp.delete()
+            val done = where
+            val msg = if (done == null) {
+                "✗ PDF دروست نەکرا (ئینتەرنێت و بۆشایی مۆبایلەکە بپشکنە)"
+            } else {
+                (if (missing > 0) "⚠ " + missing + " وێنە نەهاتن، PDF ناتەواوە" else "✓ PDF پاشەکەوت کرا") + ":\n" + done
+            }
+            Net.ui.post {
+                try { p.dlg.dismiss() } catch (e: Throwable) { }
+                Toast.makeText(act, msg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
