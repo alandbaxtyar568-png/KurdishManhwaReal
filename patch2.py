@@ -1101,6 +1101,23 @@ object Admin {
         }
     }
 
+    /** وێنەی لاپەڕە بۆ ستۆدیۆ */
+    private fun decode(bytes: ByteArray, maxW: Int): Bitmap? {
+        return try {
+            val bo = BitmapFactory.Options()
+            bo.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bo)
+            if (bo.outWidth <= 0 || bo.outHeight <= 0) return null
+            var n = 1
+            while (bo.outWidth / (n * 2) >= maxW) n *= 2
+            val o = BitmapFactory.Options()
+            o.inSampleSize = n
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
     /** هەموو چاپتەری وەرگێڕدراو دەکات بە یەک PDF */
     fun exportTranslated(act: Activity, title: String, items: List<ChItem>) {
         if (!ok()) return
