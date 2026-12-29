@@ -8,6 +8,7 @@ BASE = "app/src/main/java/com/kurdish/manhwareal"
 ADMIN_KT = r'''package com.kurdish.manhwareal
 
 import android.app.Activity
+import kotlin.math.abs
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Matrix
@@ -82,6 +83,299 @@ object Sfx {
     }
 }
 
+/** سڕینەوەی تەنها پیتەکان لەسەر وێنە: دەوروبەرەکە وەک خۆی دەمێنێتەوە (ڕوون)، کونەکان لە وێنەکە خۆیەوە پڕدەکرێنەوە. */
+object ArtFill {
+    private const val P = 3
+
+    fun build(bmp: Bitmap, box: Rect): FillResult? {
+        return try {
+            work(bmp, box) ?: none(box)
+        } catch (e: Throwable) {
+            none(box)
+        }
+    }
+
+    // هیچ نەسڕێتەوە باشترە لەوەی وێنەکە تێکبچێت
+    private fun none(box: Rect): FillResult =
+        FillResult(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888), Rect(box))
+
+    private fun morph(a: IntArray, w: Int, h: Int, r: Int, max: Boolean): IntArray {
+        fun pass(src: IntArray, horiz: Boolean): IntArray {
+            val out = IntArray(w * h)
+            for (y in 0 until h) for (x in 0 until w) {
+                var v = if (max) 0 else 255
+                val c = if (horiz) x else y
+                val end = minOf((if (horiz) w else h) - 1, c + r)
+                for (k in maxOf(0, c - r)..end) {
+                    val s = src[if (horiz) y * w + k else k * w + x]
+                    if (if (max) s > v else s < v) v = s
+                }
+                out[y * w + x] = v
+            }
+            return out
+        }
+        return pass(pass(a, true), false)
+    }
+
+    private fun work(bmp: Bitmap, box: Rect): FillResult? {
+        val m = maxOf(24, (box.height() * 0.6f).toInt())
+        val l = maxOf(0, box.left - m)
+        val t = maxOf(0, box.top - m)
+        val r = minOf(bmp.width, box.right + m)
+        val b = minOf(bmp.height, box.bottom + m)
+        val w = r - l
+        val h = b - t
+        if (w < 8 || h < 8 || w * h > 260000) return null
+        val n = w * h
+        val src = IntArray(n)
+        bmp.getPixels(src, 0, w, l, t, w, h)
+        val gray = IntArray(n) { (Color.red(src[it]) * 299 + Color.green(src[it]) * 587 + Color.blue(src[it]) * 114) / 1000 }
+        val rad = maxOf(4, minOf(bmp.width / 90, box.height() / 4, 12))
+        val opened = morph(morph(gray, w, h, rad, false), w, h, rad, true)
+        val closed = morph(morph(gray, w, h, rad, true), w, h, rad, false)
+
+        // پیکسێلە باریک و جیاوازەکان، تەنها لە ناو سنووری دەقەکە
+        val strong = BooleanArray(n)
+        for (y in maxOf(0, box.top - t - 2) until minOf(h, box.bottom - t + 2)) {
+            for (x in maxOf(0, box.left - l - 2) until minOf(w, box.right - l + 2)) {
+                val i = y * w + x
+                strong[i] = gray[i] - opened[i] > 60 || closed[i] - gray[i] > 60
+            }
+        }
+        // دوو ڕەنگە سەرەکییەکە: ڕەنگی پیت و ڕەنگی لێوارەکەی
+        val cnt = IntArray(216)
+        val sum = Array(216) { LongArray(3) }
+        for (i in 0 until n) if (strong[i]) {
+            val c = src[i]
+            val k = (Color.red(c) / 48) * 36 + (Color.green(c) / 48) * 6 + Color.blue(c) / 48
+            cnt[k]++
+            sum[k][0] += Color.red(c).toLong()
+            sum[k][1] += Color.green(c).toLong()
+            sum[k][2] += Color.blue(c).toLong()
+        }
+        val cols = ArrayList<IntArray>()
+        for (k in (0 until 216).sortedByDescending { cnt[it] }) {
+            if (cnt[k] == 0 || cols.size == 2) break
+            val c = IntArray(3) { (sum[k][it] / cnt[k]).toInt() }
+            if (cols.all { o -> maxOf(abs(o[0] - c[0]), abs(o[1] - c[1]), abs(o[2] - c[2])) > 90 }) cols.add(c)
+        }
+        val core = BooleanArray(n)
+        for (i in 0 until n) if (strong[i]) {
+            val c = src[i]
+            core[i] = cols.any { o -> maxOf(abs(o[0] - Color.red(c)), abs(o[1] - Color.green(c)), abs(o[2] - Color.blue(c))) < 60 }
+        }
+        val mask = BooleanArray(n)
+        var x0 = w
+        var y0 = h
+        var x1 = -1
+        var y1 = -1
+        for (y in 0 until h) for (x in 0 until w) {
+            if (!core[y * w + x]) continue
+            for (yy in maxOf(0, y - 3)..minOf(h - 1, y + 3)) for (xx in maxOf(0, x - 3)..minOf(w - 1, x + 3)) {
+                mask[yy * w + xx] = true
+            }
+            x0 = minOf(x0, x - 3); y0 = minOf(y0, y - 3)
+            x1 = maxOf(x1, x + 3); y1 = maxOf(y1, y + 3)
+        }
+        if (x1 < 0) return null
+        x0 = maxOf(0, x0); y0 = maxOf(0, y0); x1 = minOf(w - 1, x1); y1 = minOf(h - 1, y1)
+
+        val img = FloatArray(n * 3)
+        for (i in 0 until n) {
+            img[3 * i] = Color.red(src[i]).toFloat()
+            img[3 * i + 1] = Color.green(src[i]).toFloat()
+            img[3 * i + 2] = Color.blue(src[i]).toFloat()
+        }
+        inpaint(img, mask, w, h)
+
+        // تەنها پیکسێلە سڕاوەکان دەکێشرێن؛ ئەوانی تر ڕوونن
+        val cw = x1 - x0 + 1
+        val ch = y1 - y0 + 1
+        val out = IntArray(cw * ch)
+        for (y in 0 until ch) for (x in 0 until cw) {
+            val i = (y + y0) * w + x + x0
+            if (mask[i]) out[y * cw + x] = Color.rgb(
+                img[3 * i].toInt().coerceIn(0, 255),
+                img[3 * i + 1].toInt().coerceIn(0, 255),
+                img[3 * i + 2].toInt().coerceIn(0, 255)
+            )
+        }
+        val res = Bitmap.createBitmap(out, cw, ch, Bitmap.Config.ARGB_8888)
+        return FillResult(res, Rect(l + x0, t + y0, l + x1 + 1, t + y1 + 1))
+    }
+
+    private class Rnd {
+        private var s = 12345
+        fun next(n: Int): Int {
+            s = s xor (s shl 13)
+            s = s xor (s ushr 17)
+            s = s xor (s shl 5)
+            return if (n > 0) (s ushr 1) % n else 0
+        }
+    }
+
+    private fun dist(img: FloatArray, w: Int, h: Int, ax: Int, ay: Int, bx: Int, by: Int, best: Float): Float {
+        var s = 0f
+        var n = 0
+        for (dy in -P..P) {
+            val y = ay + dy
+            if (y < 0 || y >= h) continue
+            for (dx in -P..P) {
+                val x = ax + dx
+                if (x < 0 || x >= w) continue
+                val a = 3 * (y * w + x)
+                val b = 3 * ((by + dy) * w + bx + dx)
+                val r = img[a] - img[b]
+                val g = img[a + 1] - img[b + 1]
+                val u = img[a + 2] - img[b + 2]
+                s += r * r + g * g + u * u
+                n++
+            }
+            if (s > best * 49f) return 1e18f
+        }
+        return s / maxOf(1, n)
+    }
+
+    /** پڕکردنەوە بە پارچەی هاوشێوەی هەمان وێنە (PatchMatch)، لە بچووکەوە بۆ گەورە */
+    private fun inpaint(img: FloatArray, mask: BooleanArray, w: Int, h: Int) {
+        if (w < 48 || h < 48) {
+            diffuse(img, mask, w, h)
+            refine(img, mask, w, h, 4)
+            return
+        }
+        val hw = w / 2
+        val hh = h / 2
+        val small = FloatArray(hw * hh * 3)
+        val sm = BooleanArray(hw * hh)
+        for (y in 0 until hh) for (x in 0 until hw) {
+            var holes = 0
+            var n = 0
+            val j = y * hw + x
+            for (k in 0..3) {
+                val i = (2 * y + k / 2) * w + 2 * x + k % 2
+                if (mask[i]) {
+                    holes++
+                } else {
+                    for (c in 0..2) small[3 * j + c] += img[3 * i + c]
+                    n++
+                }
+            }
+            sm[j] = holes >= 2
+            if (n > 0) for (c in 0..2) small[3 * j + c] /= n.toFloat()
+        }
+        inpaint(small, sm, hw, hh)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            if (!mask[i]) continue
+            val j = minOf(y / 2, hh - 1) * hw + minOf(x / 2, hw - 1)
+            for (c in 0..2) img[3 * i + c] = small[3 * j + c]
+        }
+        refine(img, mask, w, h, if (w * h > 20000) 2 else 4)
+    }
+
+    private fun diffuse(img: FloatArray, mask: BooleanArray, w: Int, h: Int) {
+        val known = BooleanArray(w * h) { !mask[it] }
+        for (pass in 0 until 300) {
+            val next = known.copyOf()
+            var any = false
+            for (y in 0 until h) for (x in 0 until w) {
+                val i = y * w + x
+                if (known[i]) continue
+                var a = 0f
+                var b = 0f
+                var c = 0f
+                var n = 0
+                for (yy in maxOf(0, y - 1)..minOf(h - 1, y + 1)) for (xx in maxOf(0, x - 1)..minOf(w - 1, x + 1)) {
+                    val q = yy * w + xx
+                    if (!known[q]) continue
+                    a += img[3 * q]; b += img[3 * q + 1]; c += img[3 * q + 2]; n++
+                }
+                if (n > 0) {
+                    img[3 * i] = a / n; img[3 * i + 1] = b / n; img[3 * i + 2] = c / n
+                    next[i] = true
+                    any = true
+                }
+            }
+            next.copyInto(known)
+            if (!any) break
+        }
+    }
+
+    private fun refine(img: FloatArray, mask: BooleanArray, w: Int, h: Int, em: Int) {
+        val n = w * h
+        val valid = BooleanArray(n)
+        val srcs = IntArray(n)
+        var ns = 0
+        for (y in P until h - P) for (x in P until w - P) {
+            var ok = true
+            var dy = -P
+            while (ok && dy <= P) {
+                for (dx in -P..P) if (mask[(y + dy) * w + x + dx]) { ok = false; break }
+                dy++
+            }
+            if (ok) {
+                valid[y * w + x] = true
+                srcs[ns++] = y * w + x
+            }
+        }
+        if (ns == 0) return
+        val target = BooleanArray(n)
+        for (y in 0 until h) for (x in 0 until w) if (mask[y * w + x]) {
+            for (yy in maxOf(0, y - P)..minOf(h - 1, y + P)) for (xx in maxOf(0, x - P)..minOf(w - 1, x + P)) target[yy * w + xx] = true
+        }
+        val rnd = Rnd()
+        val nn = IntArray(n)
+        val nd = FloatArray(n)
+        val acc = FloatArray(n * 3)
+        val wt = FloatArray(n)
+        for (i in 0 until n) if (target[i]) nn[i] = srcs[rnd.next(ns)]
+        for (itn in 0 until em) {
+            for (i in 0 until n) if (target[i]) nd[i] = dist(img, w, h, i % w, i / w, nn[i] % w, nn[i] / w, 1e16f)
+            for (pass in 0 until 3) {
+                val fwd = pass % 2 == 0
+                val st = if (fwd) -1 else 1
+                for (k in 0 until n) {
+                    val i = if (fwd) k else n - 1 - k
+                    if (!target[i]) continue
+                    val x = i % w
+                    val y = i / w
+                    fun tryAt(s: Int) {
+                        if (s < 0 || s >= n || !valid[s]) return
+                        val d = dist(img, w, h, x, y, s % w, s / w, nd[i])
+                        if (d < nd[i]) { nd[i] = d; nn[i] = s }
+                    }
+                    if (x + st >= 0 && x + st < w && target[i + st]) tryAt(nn[i + st] - st)
+                    if (y + st >= 0 && y + st < h && target[i + st * w]) tryAt(nn[i + st * w] - st * w)
+                    var rr = maxOf(w, h)
+                    while (rr >= 1) {
+                        val sx = nn[i] % w + rnd.next(2 * rr + 1) - rr
+                        val sy = nn[i] / w + rnd.next(2 * rr + 1) - rr
+                        if (sx >= 0 && sy >= 0 && sx < w && sy < h) tryAt(sy * w + sx)
+                        rr /= 2
+                    }
+                }
+            }
+            acc.fill(0f)
+            wt.fill(0f)
+            for (i in 0 until n) if (target[i]) {
+                val x = i % w
+                val y = i / w
+                val g = Math.exp(-nd[i] / 2400.0).toFloat() + 1e-4f
+                for (dy in -P..P) for (dx in -P..P) {
+                    val xx = x + dx
+                    val yy = y + dy
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h || !mask[yy * w + xx]) continue
+                    val s = (nn[i] / w + dy) * w + nn[i] % w + dx
+                    val q = yy * w + xx
+                    for (c in 0..2) acc[3 * q + c] += g * img[3 * s + c]
+                    wt[q] += g
+                }
+            }
+            for (i in 0 until n) if (mask[i] && wt[i] > 0f) for (c in 0..2) img[3 * i + c] = acc[3 * i + c] / wt[i]
+        }
+    }
+}
+
 object Admin {
     @Volatile var editOn = false
     val imgs = ArrayList<Chapter.Img>()
@@ -146,6 +440,10 @@ object Admin {
     fun hook(act: Activity, v: View, ci: ChItem, onDone: () -> Unit) {
         v.post {
             if (ok() && findOver(act, ci) != null) v.visibility = View.INVISIBLE
+            if (ok()) {
+                val k = findScale(act, ci)
+                if (k != 1f) applyScale(v, ci, k)
+            }
             if (ok() && restore(act, ci)) {
                 if (v is TextView) v.text = ci.tr
                 onDone()
@@ -157,6 +455,56 @@ object Admin {
             return
         }
         v.setOnClickListener { edit(act, ci, onDone) }
+    }
+
+    // ---------------- قەبارەی نووسین (ئەدمین) ----------------
+
+    private fun sizePrefs(act: Activity) = act.getSharedPreferences("admin_size", Activity.MODE_PRIVATE)
+
+    private fun findScale(act: Activity, ci: ChItem): Float {
+        val k = editKey(ci) ?: return 1f
+        val sp = sizePrefs(act)
+        for (d in intArrayOf(0, -1, 1, -2, 2)) {
+            val key = k.first + (k.second + d)
+            if (sp.contains(key)) return sp.getFloat(key, 1f)
+        }
+        return 1f
+    }
+
+    private fun saveScale(act: Activity, ci: ChItem, v: Float) {
+        val k = editKey(ci) ?: return
+        val ed = sizePrefs(act).edit()
+        for (d in -2..2) ed.remove(k.first + (k.second + d))
+        if (v != 1f) ed.putFloat(k.first + k.second, v)
+        ed.apply()
+    }
+
+    /** دەقەکە گەورە/بچووک دەکات بەبێ ئەوەی شوێنی پاککردنەوەکە بجووڵێت */
+    private fun applyScale(v: View, ci: ChItem, k: Float) {
+        val tv = v as? TextView ?: return
+        val lp = tv.layoutParams as? FrameLayout.LayoutParams ?: return
+        val ins = ci.inset ?: intArrayOf(0, 0, 0, 0)
+        val hasFill = ci.fill != null
+        val base = if (hasFill) ins else intArrayOf(6, 3, 6, 3)
+        val areaW = (ci.w - base[0] - base[2]).coerceAtLeast(1)
+        val areaH = (ci.h - base[1] - base[3]).coerceAtLeast(1)
+        val dx = if (k > 1f) (areaW * (k - 1f) / 2f).toInt() else 0
+        val dy = if (k > 1f) (areaH * (k - 1f) / 2f).toInt() else 0
+        val sx = if (k < 1f) (areaW * (1f - k) / 2f).toInt() else 0
+        val sy = if (k < 1f) (areaH * (1f - k) / 2f).toInt() else 0
+        lp.width = ci.w + 2 * dx
+        lp.height = ci.h + 2 * dy
+        lp.leftMargin = -dx
+        lp.topMargin = -dy
+        tv.layoutParams = lp
+        tv.setAutoSizeTextTypeUniformWithConfiguration(4, 90, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        val fill = ci.fill
+        if (fill != null) {
+            val bd = android.graphics.drawable.BitmapDrawable(tv.resources, fill)
+            bd.setFilterBitmap(true)
+            tv.background = android.graphics.drawable.InsetDrawable(bd, ins[0] + dx, ins[1] + dy, ins[2] + dx, ins[3] + dy)
+        }
+        tv.setPadding(base[0] + sx, base[1] + sy, base[2] + sx, base[3] + sy)
     }
 
     private fun apply(ci: ChItem, t: String) {
@@ -198,7 +546,21 @@ object Admin {
             col.addView(r, LinearLayout.LayoutParams(MATCH, WRAP))
         }
 
+        var scale = findScale(act, ci)
+        val label = Ui.tv(act, "", 14f, Ui.TEXT, true)
+        label.gravity = Gravity.CENTER
+        fun show() { label.text = "قەبارەی نووسین: " + Math.round(scale * 100) + "%" }
+        show()
+        label.setPadding(0, Ui.dp(act, 10), 0, 0)
+        col.addView(label, LinearLayout.LayoutParams(MATCH, WRAP))
+        row(
+            Ui.button(act, "➕ گەورەتر", false) { scale = (Math.round(scale * 10) + 1).coerceAtMost(25) / 10f; show() },
+            Ui.button(act, "➖ بچووکتر", false) { scale = (Math.round(scale * 10) - 1).coerceAtLeast(4) / 10f; show() }
+        )
+
         val save = Ui.button(act, "پاشەکەوت", true) {
+            saveScale(act, ci, scale)
+            ci.view?.let { applyScale(it, ci, scale) }
             apply(ci, et.text.toString().trim())
             remember(act, ci)
             dlg.dismiss()
@@ -1530,7 +1892,10 @@ object Admin {
             }
             val text = tr.trim()
             if (text.isEmpty()) continue
-            drawText(c, text, if (ov != null) font(act, ov.font) else tf, l, t, w, h, ci, s)
+            val k = if (ok()) findScale(act, ci) else 1f
+            val gx = w * (k - 1f) / 2f
+            val gy = h * (k - 1f) / 2f
+            drawText(c, text, if (ov != null) font(act, ov.font) else tf, l - gx, t - gy, w * k, h * k, ci, s * k)
         }
     }
 
@@ -1610,12 +1975,13 @@ def insert_before(path, prefix, new_lines, marker):
 def main():
     web = BASE + "/Web.kt"
     chap = BASE + "/Chapter.kt"
+    speed = BASE + "/Speed.kt"
     if not os.path.exists(web) or not os.path.exists(chap):
         log("WARNING admin features SKIPPED (Web.kt / Chapter.kt missing)")
         return
 
     # ---- ئەدمین: یان هەمووی زیاد دەبێت یان هیچی (بۆ ئەوەی بیڵد نەشکێت)
-    saved = {p: read(p) for p in (web, chap) if os.path.exists(p)}
+    saved = {p: read(p) for p in (web, chap, speed) if os.path.exists(p)}
     results = []
 
     def need(*args):
@@ -1683,6 +2049,10 @@ def main():
     )
     need(web, "Chapter.workers.execute {", ["Admin.imgs.add(img)"], "Admin.imgs.add(")
     need(web, "if (!gem && ci.gem) return", ["if (ci.locked) return"], "ci.locked")
+
+    # ---- لەسەر وێنە تەنها پیتەکان بسڕەرەوە، نەک چوارگۆشە
+    need(speed, "val thr = if (uniform)", ["if (!uniform) return ArtFill.build(bmp, box)"], "!uniform) return ArtFill")
+    need(speed, "if (ink > 30 && gone < ink * 0.6)", ["if (ink > 30 && gone < ink * 0.6) return ArtFill.build(bmp, box) // art"], "ArtFill.build(bmp, box) // art")
 
     if not all(results):
         for p, text in saved.items():
