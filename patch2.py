@@ -60,6 +60,28 @@ import java.io.FileOutputStream
  *  - دەستکاری / سڕینەوەی دەقی وەرگێڕدراو لەسەر چاپتەر (دوای «هەموو چاپتەر»)
  *  - دروستکردنی PDF لە چاپتەری وەرگێڕدراو
  */
+/** دەنگی سەر وێنە (SFX) دەستی لێ نادرێت: سڕینەوەی لەسەر وێنە پەڵە دروست دەکات. */
+object Sfx {
+    private val WORDS = setOf(
+        "MUTTER", "MURMUR", "RUSTLE", "THUD", "WHOOSH", "SWOOSH", "CLATTER",
+        "THWACK", "FLINCH", "SHUDDER", "TWITCH", "CHATTER"
+    )
+
+    fun isArt(b: com.google.mlkit.vision.text.Text.TextBlock): Boolean {
+        val words = b.text.split(Regex("\\s+")).map { w -> w.filter { it.isLetter() }.uppercase() }.filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 4) return false
+        // هەموو وشەکان دەنگن (وەک MUTTER MUTTER)
+        if (words.all { it in WORDS }) return true
+        // نووسینی لار: قسەی ناو بالۆن ڕاستە، دەنگی سەر وێنە لارە
+        val tilts = b.lines.mapNotNull { line ->
+            val p = line.cornerPoints
+            if (p == null || p.size < 2) null
+            else Math.abs(Math.toDegrees(Math.atan2((p[1].y - p[0].y).toDouble(), (p[1].x - p[0].x).toDouble())))
+        }
+        return tilts.isNotEmpty() && tilts.all { it > 12.0 }
+    }
+}
+
 object Admin {
     @Volatile var editOn = false
     val imgs = ArrayList<Chapter.Img>()
@@ -1600,6 +1622,8 @@ def main():
         results.append(insert_before(*args))
 
     need(chap, "var gem = false", ["var locked = false"], "var locked")
+
+    need(chap, "raw.add(Merge.Item(", ["if (Sfx.isArt(b)) continue"], "Sfx.isArt(")
 
     # ---- ئەدمین: Web.kt
     need(
