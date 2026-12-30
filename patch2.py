@@ -2242,6 +2242,26 @@ def main():
         "// login-timeout",
     )
 
+    # ---- هۆکاری ڕاستەقینەی سەرنەکەوتنی /chapter پیشان بدە
+    insert_before(
+        BASE + "/Auth.kt", "m.contains(\"HTTP 429\") -> {",
+        [
+            "m.contains(\"HTTP 402\") -> { // quota-reason",
+            "    Toast.makeText(act, \"ماوەی ئەکاونتەکەت تەواو بووە یان ڕاگیراوە. پەیوەندی بە ئەدمین بکە.\", Toast.LENGTH_LONG).show()",
+            "    cb(false)",
+            "}",
+            "m.contains(\"LOGIN_REQUIRED\") -> {",
+            "    Toast.makeText(act, \"چوونەژوورەوەکەت بەسەرچووە. ئەپەکە دابخە و بیکەرەوە.\", Toast.LENGTH_LONG).show()",
+            "    cb(false)",
+            "}",
+            "!m.contains(\"HTTP 429\") -> {",
+            "    Toast.makeText(act, \"سێرڤەر سەرنەکەوت: \" + m.take(90), Toast.LENGTH_LONG).show()",
+            "    cb(false)",
+            "}",
+        ],
+        "// quota-reason",
+    )
+
     if not all(results):
         for p, text in saved.items():
             write(p, text)
